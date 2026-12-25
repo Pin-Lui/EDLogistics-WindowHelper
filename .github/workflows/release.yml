@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check plugin.py
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -qx "PLUGIN_VERSION = \"$version\"" plugin.py || { echo "plugin.py does not say version $version"; exit 1; }
+          python3 -m py_compile plugin.py
+
+      - name: Pack the zip to unpack into the EDLogistics folder
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack/plugins/WindowHelper"
+          cp plugin.py "$RUNNER_TEMP/pack/plugins/WindowHelper/"
+          (cd "$RUNNER_TEMP/pack" && zip -r "$GITHUB_WORKSPACE/WindowHelper.zip" plugins)
+
+      - name: Put it into a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --quiet --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" WindowHelper.zip plugin.py --draft --verify-tag \
+            --title "WindowHelper $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

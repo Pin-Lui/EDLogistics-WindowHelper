@@ -2,6 +2,8 @@
 
 A plugin for [EDLogistics](https://github.com/SmokeyRooster/EDLogistics) that adds a **WindowHelper** tab: a small window manager for running several Elite Dangerous clients on one PC. It finds the game windows, names each by its commander, puts them back where you saved them, frames the active one, and switches between them with a key or button.
 
+![The WindowHelper tab with four game windows and three cycle groups](https://github.com/user-attachments/assets/bd56d0aa-ddb6-48c2-9f28-294b7ad7e88d)
+
 ## Install
 
 1. You need EDLogistics **2.5.6 or newer**.

@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-PLUGIN_VERSION = "1.0.1"
+PLUGIN_VERSION = "1.0.2"
 
 logger = logging.getLogger("WindowHelper")
 
@@ -49,7 +49,8 @@ GAME_EXE = "elitedangerous64.exe"
 JOURNAL_PARTS = ("Saved Games", "Frontier Developments", "Elite Dangerous")
 SCAN_SECONDS = 1.0            # how often the game windows are looked at
 JOURNAL_SECONDS = 2.0         # how often a game's journal is read for its commander
-START_SLACK_SECONDS = 60.0    # a journal may be this much older than its game's start
+START_SLACK_SECONDS = 2.0     # a journal may be this much older than its game's start (the clocks' rounding)
+PLACE_DELAY_SECONDS = 5.0     # a game that just started is placed this long after its window showed: the game sets its window up first
 OWNER_RETRY_SECONDS = 30.0    # so long until Windows is asked again who runs a game
 MAX_READ_BYTES = 32 * 1024 * 1024
 DEFAULT_SETTINGS = {"auto_apply": True, "highlight": True}
@@ -110,7 +111,12 @@ def normalize_data(raw: Any) -> Dict[str, Any]:
                     members.append(member)
             groups.append({"name": group["name"].strip(), "members": members,
                            "forward": valid_key(group.get("forward")), "backward": valid_key(group.get("backward"))})
+    users = {}
+    for user, name in (data.get("users") if isinstance(data.get("users"), dict) else {}).items():
+        if isinstance(user, str) and user.strip() and isinstance(name, str) and name.strip():
+            users[user.strip().lower()] = name.strip()
     out = dict(data)
+    out["users"] = users
     out["settings"] = settings
     out["commanders"] = commanders
     out["groups"] = groups
@@ -358,7 +364,10 @@ class Game:
         self.offset = 0
         self.commander = ""
         self.next_read = 0.0
-        self.placed_for: Optional[str] = None      # the commander the saved position was applied for
+        self.placed_for: Optional[Tuple[str, bool]] = None      # the commander the saved position was applied for, and whether the journal had named him
+        self.named = False            # True: the game's own journal names the commander; False: remembered for its Windows user
+        self.fresh = False            # True: the game started while the plugin ran
+        self.found = 0.0              # when its window was first seen
         self.place: Dict[str, Any] = {}
 
 
@@ -371,6 +380,7 @@ class WindowHelper:
         self._now = now
         self.lock = threading.RLock()
         self.games: Dict[int, Game] = {}
+        self.looked = False           # True after the first look: games found later have just started
         self.app_folders: Dict[str, str] = {}      # journal folders the app has told us about (lower case -> as given)
         self.screens: List[Dict[str, Any]] = []
         self.foreground = 0
@@ -430,7 +440,9 @@ class WindowHelper:
                 game = self.games.get(entry["window"])
                 if game is None or game.pid != entry["pid"]:
                     self.games[entry["window"]] = game = Game(entry["window"], entry["pid"], entry["started"])
-                    logger.info("Game window found (process %s)", game.pid)
+                    game.fresh, game.found = self.looked, self._now()
+                    logger.info("Game window found (process %s)%s", game.pid, ", just started" if game.fresh else "")
+            self.looked = True
             games = list(self.games.values())
         for game in games:      # every game's user first: whether two share a journal folder decides how a journal is picked
             self._who(game)
@@ -460,23 +472,45 @@ class WindowHelper:
         game.next_read = now + JOURNAL_SECONDS
         try:
             journal = self._pick_journal(game)
-            if not journal:
-                return
-            if journal != game.journal:
+            if journal and journal != game.journal:
                 if not same_session(game.journal, journal):
-                    game.commander = ""
+                    if game.named:
+                        game.placed_for = None      # a new session under a name from an older journal: placed again at its login
+                    game.commander, game.named = "", False
                 game.journal, game.offset = journal, 0
-            before = game.commander
-            self._read_journal(game)
-            if game.commander != before:
-                logger.info("Process %s is commander %s", game.pid, game.commander)
+            before = (game.commander, game.named)
+            if journal:
+                self._read_journal(game)
+            if not game.named:
+                self._remembered(game)
+            if (game.commander, game.named) != before:
+                logger.info("Process %s is commander %s%s", game.pid, game.commander, "" if game.named else " (remembered for its Windows user; the journal does not name him yet)")
                 if game.commander:
                     with self.lock:
+                        changed = False
                         if game.commander not in self.data["commanders"]:     # known from now on, for the groups
                             self.data["commanders"][game.commander] = {}
+                            changed = True
+                        user = game.user.strip().lower()
+                        if game.named and user and not self._shares_user(game) and self.data["users"].get(user) != game.commander:
+                            self.data["users"][user] = game.commander      # for the next start: who this Windows user is
+                            changed = True
+                        if changed:
                             self._write_data()
         except OSError as exc:
             logger.debug("Journal of process %s could not be read: %s", game.pid, exc)
+
+    def _shares_user(self, game: Game) -> bool:
+        """True if another running game belongs to the same Windows user: the user alone does not say who is who."""
+        with self.lock:
+            return any(g is not game and g.user and g.user.lower() == game.user.lower() for g in self.games.values())
+
+    def _remembered(self, game: Game) -> None:
+        """Until its journal names him: the commander this game's Windows user had last time, if the user runs one game."""
+        user = game.user.strip().lower()
+        with self.lock:
+            name = self.data["users"].get(user, "") if user else ""
+        game.commander = name if name and not self._shares_user(game) else ""
 
     def _journal_folder(self, sid: str, user: str) -> Optional[str]:
         profile = self.system.profile_dir(sid, user)
@@ -526,7 +560,7 @@ class WindowHelper:
         for line in chunk[:end].decode("utf-8", errors="ignore").split("\n"):
             name = commander_in(line)
             if name:
-                game.commander = name
+                game.commander, game.named = name, True
 
     def _follow(self, game: Game) -> None:
         """Reads where a game's window is, and applies its commander's saved position once (setting on).
@@ -536,8 +570,10 @@ class WindowHelper:
         game.place = place = self.system.place(game.window)
         if not game.commander or not place or place.get("minimized"):
             return
-        if game.placed_for != game.commander:
-            game.placed_for = game.commander
+        if game.fresh and self._now() - game.found < PLACE_DELAY_SECONDS:
+            return                    # a game that just started sets its own window up first
+        if game.placed_for != (game.commander, game.named):      # once by the remembered name, once more when the journal names him (the login)
+            game.placed_for = (game.commander, game.named)
             if self.data["settings"]["auto_apply"] and self._position(game.commander):
                 self._apply(game)
 

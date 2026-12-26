@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.0.1"
 
 logger = logging.getLogger("WindowHelper")
 
@@ -207,9 +207,48 @@ def pad_fits(bind: Dict[str, Any], device: Dict[str, Any], what: Tuple[str, int]
     return bind["path"].lower() == device["path"].lower() or twins <= 1
 
 
+BARE_NAMES = ("controller", "gamepad", "game controller", "joystick", "usb input device", "hid-compliant game controller")
+
+
+def nameless(vid: int, pid: int) -> str:
+    """What a controller is called while Windows gives no name for it."""
+    return "Controller %04X:%04X" % (vid, pid)
+
+
+def plumbing(name: str) -> bool:
+    """True for what Windows calls the wiring between a controller and the PC, not the controller:
+    'Bluetooth LE Service {00001812-...}', 'Bluetooth LE Device 3cfa061182b8', 'USB Input Device', 'HID-compliant ...'."""
+    low = name.lower()
+    return bool(re.search(r"\{[0-9a-f]{8}-[0-9a-f-]{27}\}", low) or re.search(r"\b[0-9a-f]{12}$", low)
+                or re.match(r"(bluetooth|usb|hid)\b.*\b(service|device|dienst|gerät|geraet|eingabegerät)\b", low)
+                or low.startswith("hid-") or low.startswith("hid "))
+
+
+def pick_name(told: List[str], registry: str) -> str:
+    """A controller's name out of what Windows says about it, in the order asked: the first real name.
+
+    A bare word such as "Controller" counts only when nothing better is there; the registry's name goes before it.
+    """
+    clean = [" ".join(str(name).split()) for name in told if name and str(name).strip()]
+    clean = [name for name in clean if not plumbing(name)]
+    real = [name for name in clean if name.lower() not in BARE_NAMES]
+    registry = " ".join(str(registry or "").split())
+    registry = "" if plumbing(registry) else registry
+    return (real + ([registry] if registry else []) + clean + [""])[0][:60]
+
+
+def instance_id(path: str) -> str:
+    """Windows' name of a device in its device tree, out of the path raw input gives:
+    '\\\\?\\HID#VID_045E&PID_0B13&IG_00#8&1a2b&0&0000#{4d1e55b2-...}' -> 'HID\\VID_045E&PID_0B13&IG_00\\8&1a2b&0&0000'."""
+    text = path[4:] if path.startswith(("\\\\?\\", "\\\\.\\")) else path
+    if text.endswith("}") and "#{" in text:
+        text = text[:text.rindex("#{")]
+    return text.replace("#", "\\")
+
+
 def pad_bind(device: Dict[str, Any], what: Tuple[str, int]) -> Dict[str, Any]:
     """The bind for a press on a controller, with its name for the page."""
-    name = device.get("name") or "Controller %04X:%04X" % (device["vid"], device["pid"])
+    name = device.get("name") or nameless(device["vid"], device["pid"])
     text = f"{name}: Button {what[1]}" if what[0] == "button" else f"{name}: Hat {HAT_NAMES[what[1]]}"
     return {"kind": "pad", "vid": device["vid"], "pid": device["pid"], "path": device["path"], what[0]: what[1], "text": text[:80]}
 
@@ -762,6 +801,22 @@ class WindowHelper:
         if window:
             self.system.activate(window)
 
+    def pad_named(self, vid: int, pid: int, name: str) -> None:
+        """Windows gave a controller's name: binds made while it had none get it too."""
+        with self.lock:
+            binds = [self.data["settings"]["release_key"]] + [g[w] for g in self.data["groups"] for w in ("forward", "backward")]
+            changed = False
+            for bind in binds:
+                if not (bind and bind.get("kind") == "pad" and (bind["vid"], bind["pid"]) == (vid, pid) and ": " in bind["text"]):
+                    continue
+                had, what = bind["text"].rsplit(": ", 1)
+                if had != name and (had == nameless(vid, pid) or plumbing(had)):      # numbers, or the wiring's name an earlier version took
+                    bind["text"] = (name + ": " + what)[:80]
+                    changed = True
+            if changed:
+                self._write_data()
+                logger.info("Binds of %s now carry its name %s", nameless(vid, pid), name)
+
     def frame_for(self, window: int) -> Optional[Tuple[str, int]]:
         """(colour, thickness) of the frame around a window, or None if it gets none."""
         with self.lock:
@@ -997,6 +1052,19 @@ class WindowsSystem:
             declare(h.HidD_GetProductString, c.c_ubyte, w.HANDLE, c.c_void_p, w.ULONG)
         except (OSError, AttributeError):
             self.hid = None
+
+        class DEVPROPKEY(c.Structure):
+            _fields_ = [("Data1", w.ULONG), ("Data2", w.USHORT), ("Data3", w.USHORT), ("Data4", c.c_ubyte * 8), ("pid", w.ULONG)]
+
+        self.DEVPROPKEY = DEVPROPKEY
+        try:
+            self.cfgmgr = c.WinDLL("cfgmgr32")
+            m = self.cfgmgr
+            declare(m.CM_Locate_DevNodeW, w.DWORD, c.POINTER(w.DWORD), w.LPCWSTR, w.ULONG)
+            declare(m.CM_Get_Parent, w.DWORD, c.POINTER(w.DWORD), w.DWORD, w.ULONG)
+            declare(m.CM_Get_DevNode_PropertyW, w.DWORD, w.DWORD, c.POINTER(DEVPROPKEY), c.POINTER(w.ULONG), c.c_void_p, c.POINTER(w.ULONG), w.ULONG)
+        except (OSError, AttributeError):
+            self.cfgmgr = None
         declare(g.CreateSolidBrush, w.HANDLE, w.DWORD)
         declare(g.DeleteObject, w.BOOL, w.HANDLE)
         try:
@@ -1273,6 +1341,69 @@ class WindowsSystem:
             u.SwitchToThisWindow(desktop, False)
         u.ClipCursor(None)
 
+    # ---- a controller's name ---------------------------------------------------------
+    def _property_key(self, guid: str, number: int):
+        parts = guid.split("-")
+        key = self.DEVPROPKEY()
+        key.Data1, key.Data2, key.Data3 = int(parts[0], 16), int(parts[1], 16), int(parts[2], 16)
+        rest = bytes.fromhex(parts[3] + parts[4])
+        for index in range(8):
+            key.Data4[index] = rest[index]
+        key.pid = number
+        return key
+
+    def _node_text(self, node: int, key) -> str:
+        """A text Windows keeps about a device in its device tree; '' if it has none."""
+        c, w, m = self.c, self.w, self.cfgmgr
+        kind, size = w.ULONG(0), w.ULONG(0)
+        m.CM_Get_DevNode_PropertyW(node, c.byref(key), c.byref(kind), None, c.byref(size), 0)
+        if not size.value or size.value > 4096:
+            return ""
+        buffer = c.create_unicode_buffer(size.value // 2 + 1)
+        if m.CM_Get_DevNode_PropertyW(node, c.byref(key), c.byref(kind), buffer, c.byref(size), 0) or kind.value != 18:   # 18: a text
+            return ""
+        return buffer.value.strip()
+
+    def device_names(self, path: str) -> List[str]:
+        """What Windows calls a controller: the name the device reported on its bus and its friendly name,
+        for the device itself and the three devices it hangs on, nearest first."""
+        if self.cfgmgr is None:
+            return []
+        c, w, m = self.c, self.w, self.cfgmgr
+        reported = self._property_key("540b947e-8b40-45bc-a8a2-6a0b894cbda2", 4)
+        friendly = self._property_key("a45c254e-df1c-4efd-8020-67d146a850e0", 14)
+        node = w.DWORD(0)
+        if m.CM_Locate_DevNodeW(c.byref(node), instance_id(path), 0):
+            return []
+        names: List[str] = []
+        for _ in range(4):
+            for key in (reported, friendly):
+                text = self._node_text(node.value, key)
+                if text:
+                    names.append(text)
+            parent = w.DWORD(0)
+            if m.CM_Get_Parent(c.byref(parent), node.value, 0):
+                break
+            node = parent
+        return names
+
+    def joystick_name(self, vid: int, pid: int) -> str:
+        """The name the registry keeps for a make and model of joystick; '' if it has none."""
+        try:
+            import winreg
+        except ImportError:
+            return ""
+        where = r"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\VID_%04X&PID_%04X" % (vid, pid)
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(root, where) as key:
+                    name = str(winreg.QueryValueEx(key, "OEMName")[0]).strip()
+                if name:
+                    return name
+            except OSError:
+                continue
+        return ""
+
     # ---- the thread that listens for keys and draws the frame ---------------------
     def run_desk(self, helper: Any, stop: threading.Event) -> None:
         """Runs until `stop` is set: keeps the keys of `helper.key_plan()` registered with Windows, tells the helper
@@ -1286,6 +1417,7 @@ class WindowsSystem:
             self._dpi(c.c_void_p(-4))               # this thread, and the windows it makes, count in real pixels
         frame = _Frame(self)
         pads = _Pads(self)
+        pads.on_name = helper.pad_named
         listening: List[int] = []
         mouse: List[Tuple[int, Dict[str, Any]]] = []
         controller: List[Tuple[int, Dict[str, Any]]] = []
@@ -1389,6 +1521,7 @@ class _Pads:
         self.class_name = "WindowHelperPads%d_%d" % (os.getpid(), int(time.time() * 1000) % 100000000)
         self.registered = False
         self.devices: Dict[int, Optional[Dict[str, Any]]] = {}     # Windows' handle of a device -> what is known of it
+        self.on_name = None                                        # told (vid, pid, name) when a device's name is found
         self.before: Dict[int, Tuple[frozenset, Optional[int]]] = {}
 
     def want(self, on: bool) -> None:
@@ -1473,9 +1606,22 @@ class _Pads:
                         name = text.value.strip()
                 finally:
                     k.CloseHandle(file)
-            device = {"vid": int(info.dwVendorId) & 0xFFFF, "pid": int(info.dwProductId) & 0xFFFF, "path": path.value, "name": name,
-                      "parsed": parsed, "hat": hat}
-            logger.info("Controller found: %s (%04X:%04X)", name or "no name", device["vid"], device["pid"])
+            vid, pid = int(info.dwVendorId) & 0xFFFF, int(info.dwProductId) & 0xFFFF
+            told, registry = [name], ""
+            try:
+                told += system.device_names(path.value)
+                registry = system.joystick_name(vid, pid)
+            except Exception as exc:
+                logger.debug("Windows' names of a controller could not be read: %s", exc)
+            logger.info("Controller %04X:%04X is called %s; in the registry: %s", vid, pid, [n for n in told if n] or "nothing", registry or "nothing")
+            name = pick_name(told, registry)
+            device = {"vid": vid, "pid": pid, "path": path.value, "name": name, "parsed": parsed, "hat": hat}
+            logger.info("Controller found: %s (%04X:%04X)", name or "no name", vid, pid)
+            if name and self.on_name:
+                try:
+                    self.on_name(vid, pid, name)
+                except Exception:
+                    logger.debug("A controller's name could not be handed on", exc_info=True)
         except Exception as exc:
             logger.debug("A controller could not be read: %s", exc)
         self.devices[handle] = device
@@ -1826,10 +1972,10 @@ body { padding: 0; font-family: "Segoe UI", Arial, sans-serif; }
 #tab-wh .wh-groups .empty { grid-column: 1 / -1; }
 #tab-wh .wh-group { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; padding: 8px 2px 0; min-width: 0; }
 #tab-wh .wh-group:first-child { padding-top: 0; }
-#tab-wh .wh-group .dispatch-panel-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#tab-wh .wh-group .dispatch-panel-title { min-width: 4ch; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #tab-wh .wh-group .card-sub { white-space: nowrap; flex: none; }
 #tab-wh .wh-group .wh-keys { margin-left: auto; display: flex; gap: 6px; align-items: center; flex: 0 1 auto; min-width: 0; }
-.wh-key { font-family: Consolas, monospace; font-size: 11px; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border); background: var(--bg-card); color: var(--fg-primary); white-space: nowrap; max-width: 26ch; overflow: hidden; text-overflow: ellipsis; }
+.wh-key { font-family: Consolas, monospace; font-size: 11px; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border); background: var(--bg-card); color: var(--fg-primary); white-space: nowrap; min-width: 4ch; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
 .wh-key.refused { border-color: var(--fg-warn); color: var(--fg-warn); }
 #tab-wh .wh-num { color: var(--fg-muted); font-size: 12px; width: 14px; text-align: right; overflow: visible; }
 .wh-swatch-btn { cursor: pointer; padding: 0; width: 18px !important; height: 18px !important; }
